@@ -67,6 +67,7 @@ const EXAMPLES = [
 const SOURCE_LABELS = {
   field: "from medicine field",
   text: "detected in your text",
+  not_in_list: "not in our medicine list yet",
   unknown: "not identified",
 };
 

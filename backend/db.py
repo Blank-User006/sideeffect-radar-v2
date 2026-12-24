@@ -367,6 +367,34 @@ def list_reports(
     return [_row_to_dict(r) for r in rows]
 
 
+REVIEW_KINDS = {
+    # Side effect not read: no effect found and not a "no reaction" report
+    "effect": "recognised = 0",
+    # Medicine typed in the form but not found in the medicine list
+    "medicine": "medicine_source = 'not_in_list'",
+}
+
+
+def list_review_queue(kind: str, limit: int = 20, db_path: Path = DB_PATH) -> dict[str, Any]:
+    """Reports the extractor could not fully read, for reviewers to update the dictionary."""
+    condition = REVIEW_KINDS[kind]
+    p = _ph()
+    with get_connection(db_path) as conn:
+        count_row = conn.execute(
+            f"SELECT COUNT(*) AS n FROM reports WHERE is_duplicate = 0 AND {condition}"
+        ).fetchone()
+        rows = conn.execute(
+            f"""
+            SELECT * FROM reports
+            WHERE is_duplicate = 0 AND {condition}
+            ORDER BY created_at DESC, id DESC
+            LIMIT {p}
+            """,
+            [limit],
+        ).fetchall()
+    return {"kind": kind, "count": int(count_row["n"] or 0), "items": [_row_to_dict(r) for r in rows]}
+
+
 def list_medicines(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
     eff_len = _effects_len_sql()
     with get_connection(db_path) as conn:

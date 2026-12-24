@@ -1389,3 +1389,26 @@ textarea {
     right: 18%;
   }
 }
+
+/* Review queue */
+.review-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.review-tabs .filter-chip {
+  background: var(--bg-soft);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.review-tabs .filter-chip.active {
+  background: var(--orange-soft);
+  color: var(--orange-dark);
+  border-color: transparent;
+}
+
+.review-card .feed-list {
+  max-height: 320px;
+}

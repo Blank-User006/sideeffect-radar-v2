@@ -33,11 +33,13 @@ try:
     from .extractor import extract_report, list_dictionary_summary
     from .load_synthetic import load_synthetic_data
     from .muril_extractor import get_muril, init_muril
+    from . import medicine_list
 except ImportError:
     import db  # type: ignore[no-redef]
     from extractor import extract_report, list_dictionary_summary  # type: ignore[no-redef]
     from load_synthetic import load_synthetic_data  # type: ignore[no-redef]
     from muril_extractor import get_muril, init_muril  # type: ignore[no-redef]
+    import medicine_list  # type: ignore[no-redef]
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("sideeffect_radar.api")
@@ -234,6 +236,7 @@ def extract_hybrid(text: str, medicine_raw: str = "") -> dict[str, Any]:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    medicine_list.load()
     db.init_db()
     if db.count_reports() == 0:
         logger.info("Empty database detected on startup; loading synthetic demo data.")
@@ -339,6 +342,7 @@ def health() -> dict[str, Any]:
         "service": "sideeffect-radar-v2",
         "database": db.backend_name(),
         "muril": muril.status,
+        "medicine_list": medicine_list.status(),
         "model_load_time_seconds": muril.load_time_seconds,
     }
 
@@ -396,6 +400,15 @@ def get_reports(
         include_duplicates=include_duplicates,
     )
     return {"items": items, "count": len(items)}
+
+
+@app.get("/api/review-queue")
+def get_review_queue(
+    kind: Literal["effect", "medicine"] = Query(default="effect"),
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict[str, Any]:
+    """Reports the system could not fully read: no side effect found, or medicine not in the list."""
+    return db.list_review_queue(kind=kind, limit=limit)
 
 
 @app.get("/api/medicines")

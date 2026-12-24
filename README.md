@@ -10,19 +10,30 @@ An anonymous Hinglish medicine side-effect intake app and reviewer dashboard. Us
 
 ## Running on Windows
 
-Use `py` (not `python`). **Do not create a virtual environment.**
+Use **Python 3.12** (`py -3.12`). The MuRIL model needs `onnxruntime`, which has no build for Python 3.15 yet. **Do not create a virtual environment.**
 
 ### Prerequisites
-- Python with `fastapi`, `uvicorn`, and `pydantic` installed (SQLite uses Python's built-in `sqlite3`)
-  - If missing: `py -m pip install fastapi uvicorn pydantic`
-- Node.js + npm
+- Python 3.12 and Node.js + npm
+- Install backend packages (once), from the project root:
+
+```powershell
+py -3.12 -m pip install --user -r backend/requirements.txt -r backend/requirements-dev.txt
+```
+
+- Download the MuRIL model files (once, about 125 MB, into `backend/model/`, which git ignores):
+
+```powershell
+py -3.12 backend/download_model.py
+```
 
 ### 1. Load synthetic demo data (SQLite)
 From the project root (`sideeffect-radar-v2`):
 
 ```powershell
-py -m backend.load_synthetic --reset
+py -3.12 -m backend.load_synthetic --reset
 ```
+
+The backend also loads the demo data by itself on first start if the database is empty.
 
 What the loader does:
 - Reads all 500 rows from `synthetic_responses_raw.tsv`.
@@ -35,10 +46,10 @@ What the loader does:
 Open Terminal 1 in the project root:
 
 ```powershell
-py -m uvicorn backend.main:app --reload --port 8000
+py -3.12 -m uvicorn backend.main:app --reload --port 8000
 ```
 
-- Health check: `http://127.0.0.1:8000/api/health`
+- Health check: `http://127.0.0.1:8000/api/health` (shows `"muril": "loaded"` when the model is working)
 - Interactive API docs: `http://127.0.0.1:8000/docs`
 
 ### 3. Start the frontend (port 5173)
@@ -55,6 +66,114 @@ npm run dev
 - QR source link: `http://localhost:5173/report?source=qr` (saves reports with `channel = "qr"`)
 - Alerts & 30-day counts: `http://localhost:5173/alerts`
 - About & methodology: `http://localhost:5173/about`
+
+---
+
+## MuRIL model (hybrid extraction)
+
+Every report is read by two methods:
+1. **Dictionary** (`backend/extractor.py`): Hinglish phrases, spelling fixes and negation rules. Also finds the medicine.
+2. **MuRIL** (`backend/muril_extractor.py`): our fine-tuned `google/muril-base-cased` model, compressed for small servers (Latin-script vocabulary only, ONNX format, int8). About 117 MB, needs no PyTorch.
+
+The results are combined:
+- Effects from both methods are merged without duplicates.
+- A MuRIL effect is dropped if the dictionary found it negated (`chakkar nahi aaya` never becomes Dizziness).
+- MuRIL's "No reaction" only counts when no effect was found.
+
+Each effect in the API response has `found_by`:
+- `dictionary`: found only by the dictionary
+- `muril`: found only by MuRIL (also has `confidence`, 0 to 1)
+- `both`: found by both (also has `confidence`)
+
+Each report also has `extractor`: `dictionary+muril` or `dictionary`.
+
+Turning MuRIL on and off:
+- `USE_MURIL=1` (default): hybrid mode.
+- `USE_MURIL=0`: dictionary only.
+- If the model files or `onnxruntime` are missing, or the startup self-test fails, the app logs one warning and runs dictionary-only. It never crashes because of MuRIL.
+
+Model source: `anu1234radha/sideeffect-muril-onnx` on Hugging Face (`model_int8.onnx`, `id_map.npy`, `tokenizer.json`, `radar_config.json`).
+
+Measured on Linux: about 320 MB memory for the whole running server (MuRIL model plus the medicine list), about 60 ms per prediction.
+
+---
+
+## Medicine list
+
+Medicines are found in this order:
+1. The curated dictionary in `backend/extractor.py` (common brands, with spelling fixes). These give the grouped names used on the dashboard, for example "Calcium supplement".
+2. The large Indian medicine list (`backend/medicine_list.py`): about 254,000 brands from the [Indian Medicine Dataset](https://github.com/junioralive/Indian-Medicine-Dataset) (MIT license). For example "Zerodol SP" becomes "Aceclofenac + Paracetamol".
+3. If neither knows it, the typed name is kept and the report goes to the "Medicine not in list" review queue.
+
+The app uses the small file `backend/data/medicine_index.json.gz` (1.5 MB, committed). To rebuild it after downloading a newer `indian_medicine_data.csv` into `backend/data/` (the CSV is ignored by git):
+
+```powershell
+py -3.12 backend/build_medicine_list.py
+```
+
+Inside free text, only unambiguous brand names are matched, and ordinary English words (from `backend/data/text_stopwords.txt`) are never treated as medicines. `/api/health` shows `medicine_list` status.
+
+---
+
+## Review queue ("Needs review" on the dashboard)
+
+Reports the system could not fully read are listed for reviewers, so nothing a user writes is silently lost:
+- **Side effect not read**: no side effect was found and it is not a "no reaction" report.
+- **Medicine not in list**: the medicine typed in the form is not in the medicine list (saved with `medicine_source = "not_in_list"`).
+
+API: `GET /api/review-queue?kind=effect` or `?kind=medicine` (optional `limit`, default 20). Duplicates are left out.
+
+Reviewers read these regularly and add the new words to `backend/extractor.py`, or new medicines to the medicine list. New examples can also go into MuRIL's next training round.
+
+---
+
+## Deployment (Supabase + Render + Vercel)
+
+### Supabase (database)
+1. Create a project (region EU West).
+2. **Connect** -> **Session pooler** -> copy the connection string and put in your database password. This is `DATABASE_URL`.
+3. The backend creates its tables on first start and loads the demo data if the database is empty.
+
+### Render (backend)
+New -> Web Service -> connect the GitHub repo, then:
+
+| Setting | Value |
+|---|---|
+| Region | Frankfurt |
+| Root Directory | `backend` |
+| Build Command | `pip install -r requirements.txt && python download_model.py` |
+| Start Command | `python -m uvicorn main:app --host 0.0.0.0 --port $PORT` |
+| Instance type | Free |
+
+Environment variables:
+
+| Name | Value |
+|---|---|
+| `PYTHON_VERSION` | `3.12.8` |
+| `DATABASE_URL` | Supabase Session pooler string |
+| `ALLOWED_ORIGINS` | your Vercel URL(s), comma-separated, no trailing slash |
+| `ADMIN_KEY` | a long random string (protects `POST /api/admin/reseed`) |
+| `FORM_KEY` | a long random string (Google Form script sends it as `X-Form-Key`) |
+| `USE_MURIL` | `1` |
+| `RATE_LIMIT` | optional, reports per minute per network/device (default 15) |
+
+The model is downloaded during the build, so it is not downloaded again each time the service wakes up. Check `https://<render-url>/api/health` after deploying.
+
+The free plan sleeps after 15 minutes without use. The first request after that takes up to a minute; the frontend shows "Starting the server, this can take up to a minute." Open the site a few minutes before a demo.
+
+### Vercel (frontend)
+New Project -> import the repo, then:
+
+| Setting | Value |
+|---|---|
+| Root Directory | `frontend` |
+| Framework | Vite |
+| Env var `VITE_API_URL` | your Render URL (Production and Preview) |
+
+`frontend/vercel.json` makes page refreshes on `/report`, `/alerts` and `/about` work.
+
+### Google Form
+The Apps Script can keep sending `POST /report` with `{"medicine", "text", "consent", "source": "google_form"}` and the `X-Form-Key` header. Only the URL needs changing to the Render URL.
 
 ---
 

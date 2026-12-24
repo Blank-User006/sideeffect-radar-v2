@@ -5,6 +5,7 @@ import {
   getMedicines,
   getMonthlyStats,
   getReports,
+  getReviewQueue,
   getSummary,
 } from "../api.js";
 import {
@@ -115,6 +116,8 @@ export default function Dashboard({ navigate, onSummary }) {
   const [selectedMonth, setSelectedMonth] = useState(() => getTodayMonthKey());
   const [selectedDate, setSelectedDate] = useState("");
 
+  const [reviewKind, setReviewKind] = useState("effect"); // "effect" | "medicine"
+  const [reviewQueue, setReviewQueue] = useState({ count: 0, items: [] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -172,9 +175,22 @@ export default function Dashboard({ navigate, onSummary }) {
     }
   }, [selectedDate, selectedMedicine]);
 
+  const loadReview = useCallback(async () => {
+    try {
+      const res = await getReviewQueue(reviewKind, 15);
+      setReviewQueue({ count: res.count || 0, items: res.items || [] });
+    } catch {
+      // core error message already covers a backend outage
+    }
+  }, [reviewKind]);
+
   useEffect(() => {
     loadCore();
   }, [loadCore]);
+
+  useEffect(() => {
+    loadReview();
+  }, [loadReview]);
 
   useEffect(() => {
     loadChart();
@@ -193,6 +209,7 @@ export default function Dashboard({ navigate, onSummary }) {
     loadChart();
     loadCalendar();
     loadFeed();
+    loadReview();
   };
 
   const calendarCountMap = useMemo(() => {
@@ -761,6 +778,78 @@ export default function Dashboard({ navigate, onSummary }) {
               );
             })}
           </div>
+        </div>
+
+        {/* Review queue: reports the system could not fully read */}
+        <div className="card feed-card review-card">
+          <div className="card-header" style={{ marginBottom: 10 }}>
+            <div>
+              <h2 className="card-title">Needs review</h2>
+              <p className="card-subtitle">
+                Reports we could not fully read. Add their words or medicines to the dictionary.
+              </p>
+            </div>
+          </div>
+
+          <div className="review-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={reviewKind === "effect"}
+              className={`filter-chip ${reviewKind === "effect" ? "active" : ""}`}
+              onClick={() => setReviewKind("effect")}
+            >
+              Side effect not read
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={reviewKind === "medicine"}
+              className={`filter-chip ${reviewKind === "medicine" ? "active" : ""}`}
+              onClick={() => setReviewKind("medicine")}
+            >
+              Medicine not in list
+            </button>
+          </div>
+
+          <p className="card-subtitle" style={{ margin: "8px 0" }}>
+            {reviewQueue.count} {reviewQueue.count === 1 ? "report" : "reports"}
+          </p>
+
+          {reviewQueue.items.length === 0 ? (
+            <div className="empty-state">Nothing to review right now.</div>
+          ) : (
+            <div className="feed-list">
+              {reviewQueue.items.map((r) => (
+                <div key={`review-${r.id}`} className="feed-item">
+                  <div className="feed-top">
+                    <span className="feed-med">
+                      {reviewKind === "medicine" ? r.medicine_raw : r.medicine_standard}
+                    </span>
+                    <span className="feed-time" style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                      <IconClock size={11} />
+                      {formatDateTime(r.created_at)}
+                    </span>
+                  </div>
+                  <p className="feed-text">{r.text_raw}</p>
+                  <div className="tag-row">
+                    {reviewKind === "medicine" ? (
+                      (r.effects || []).map((e, i) => (
+                        <span key={`rv-${r.id}-${e.term}-${i}`} className="tag tag-effect">
+                          {e.term}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="tag tag-none">Unrecognised</span>
+                    )}
+                    <span className={`tag tag-channel ${r.channel === "synthetic" ? "synthetic" : ""}`}>
+                      {r.channel}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </aside>
     </div>

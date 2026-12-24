@@ -7,6 +7,11 @@ and the synthetic dataset templates. Never claims causality or medical advice.
 from __future__ import annotations
 
 import re
+
+try:
+    from . import medicine_list
+except ImportError:
+    import medicine_list  # type: ignore[no-redef]
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -429,15 +434,19 @@ def _strip_artifacts(text: str) -> tuple[str, list[str]]:
 def resolve_medicine(medicine_raw: str, text: str) -> tuple[str, str]:
     """Resolve raw medicine input (and fallback text scan) to (standard_name, source).
 
-    Returns source in {"field", "text", "unknown"}.
+    Returns source in {"field", "text", "not_in_list", "unknown"}.
     """
     raw_norm = normalize_text(medicine_raw).lower()
     if raw_norm and raw_norm not in UNKNOWN_MEDICINE_VALUES:
         for _key, standard, pat in COMPILED_MEDICINES:
             if pat.search(raw_norm):
                 return standard, "field"
-        # Preserve user-supplied medicine label cleanly when not in dictionary
-        return normalize_text(medicine_raw), "field"
+        # Not in the curated dictionary: try the large Indian medicine list
+        listed = medicine_list.lookup_field(raw_norm)
+        if listed:
+            return listed, "field"
+        # Not in either list: keep the user's label and mark it for the review queue
+        return normalize_text(medicine_raw), "not_in_list"
 
     # Fallback: scan report text for a medicine mention
     text_norm = normalize_text(text)
@@ -445,6 +454,9 @@ def resolve_medicine(medicine_raw: str, text: str) -> tuple[str, str]:
     for _key, standard, pat in COMPILED_MEDICINES:
         if pat.search(text_clean):
             return standard, "text"
+    listed = medicine_list.lookup_text(text_clean)
+    if listed:
+        return listed, "text"
 
     return "Unknown", "unknown"
 

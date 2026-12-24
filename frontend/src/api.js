@@ -110,6 +110,10 @@ export function getReports({ limit = 25, date = "", medicine = "", channel = "" 
   return fetchJson(`/api/reports?${params.toString()}`);
 }
 
+export function getReviewQueue(kind = "effect", limit = 20) {
+  return fetchJson(`/api/review-queue?kind=${encodeURIComponent(kind)}&limit=${limit}`);
+}
+
 export function getDictionary() {
   return fetchJson("/api/dictionary");
 }
