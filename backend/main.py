@@ -33,18 +33,34 @@ _RATE_LIMIT_MAX_REQUESTS = 15
 _rate_buckets: dict[str, deque[float]] = {}
 
 
-def _check_rate_limit(request: Request) -> None:
-    """Enforce per-device sliding-window rate limit purely in memory."""
-    device_id = request.headers.get("x-device-id", "").strip()
-    if device_id:
-        raw_key = f"dev:{device_id}"
-    else:
-        # Ephemeral fallback when no browser device ID header is supplied.
-        # Value is immediately hashed with a random startup salt and never stored/logged.
-        client_host = request.client.host if request.client else "unknown"
-        raw_key = f"cli:{client_host}"
-
+def _record_and_check_bucket(raw_key: str, now: float, cutoff: float) -> bool:
+    """Return True if request is allowed for this hashed key (without recording on deny)."""
     bucket_key = hmac.new(_RATE_LIMIT_SALT, raw_key.encode("utf-8"), hashlib.sha256).hexdigest()
+    dq = _rate_buckets.get(bucket_key)
+    if dq is None:
+        dq = deque()
+        _rate_buckets[bucket_key] = dq
+    while dq and dq[0] < cutoff:
+        dq.popleft()
+    return len(dq) < _RATE_LIMIT_MAX_REQUESTS
+
+
+def _record_bucket(raw_key: str, now: float) -> None:
+    bucket_key = hmac.new(_RATE_LIMIT_SALT, raw_key.encode("utf-8"), hashlib.sha256).hexdigest()
+    dq = _rate_buckets.get(bucket_key)
+    if dq is None:
+        dq = deque()
+        _rate_buckets[bucket_key] = dq
+    dq.append(now)
+
+
+def _check_rate_limit(request: Request) -> None:
+    """Enforce per-IP AND per-device sliding-window rate limits purely in memory.
+
+    Rotating or omitting X-Device-Id cannot bypass the limit because the salted hash
+    of the client IP is always checked independently. Neither the IP nor the device ID
+    is ever stored, logged, or returned.
+    """
     now = time.monotonic()
     cutoff = now - _RATE_LIMIT_WINDOW_SEC
 
@@ -54,20 +70,22 @@ def _check_rate_limit(request: Request) -> None:
         for k in stale_keys:
             _rate_buckets.pop(k, None)
 
-    dq = _rate_buckets.get(bucket_key)
-    if dq is None:
-        dq = deque()
-        _rate_buckets[bucket_key] = dq
+    client_host = request.client.host if request.client else "unknown"
+    keys = [f"ip:{client_host}"]
 
-    while dq and dq[0] < cutoff:
-        dq.popleft()
+    device_id = request.headers.get("x-device-id", "").strip()
+    if device_id:
+        keys.append(f"dev:{device_id}")
 
-    if len(dq) >= _RATE_LIMIT_MAX_REQUESTS:
-        raise HTTPException(
-            status_code=429,
-            detail="Too many reports submitted from this device. Please wait a minute and try again.",
-        )
-    dq.append(now)
+    for raw_key in keys:
+        if not _record_and_check_bucket(raw_key, now, cutoff):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many reports submitted from this device or network. Please wait a minute and try again.",
+            )
+
+    for raw_key in keys:
+        _record_bucket(raw_key, now)
 
 
 @asynccontextmanager
