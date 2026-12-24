@@ -1412,3 +1412,120 @@ textarea {
 .review-card .feed-list {
   max-height: 320px;
 }
+
+/* Report photos */
+.photo-help {
+  display: block;
+  margin: 2px 0 10px;
+  line-height: 1.45;
+}
+
+.photo-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.photo-thumb {
+  position: relative;
+  width: 112px;
+  height: 112px;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+}
+
+.photo-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.photo-remove {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: rgba(18, 23, 20, 0.78);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 0;
+  cursor: pointer;
+}
+
+.photo-add {
+  width: 112px;
+  height: 112px;
+  border-radius: var(--radius-md);
+  border: 1.5px dashed var(--sage);
+  background: var(--sage-soft);
+  color: var(--sage-dark);
+  font-size: 13px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  cursor: pointer;
+}
+
+.tag-photo {
+  background: var(--sage-soft);
+  border: 1px solid var(--sage-light);
+  color: var(--sage-dark);
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.photo-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(18, 23, 20, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 1000;
+}
+
+.photo-modal {
+  width: min(760px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.photo-modal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.photo-figure {
+  margin: 0;
+}
+
+.photo-figure img {
+  width: 100%;
+  max-height: 60vh;
+  object-fit: contain;
+  border-radius: var(--radius-md);
+  background: var(--bg-soft);
+  display: block;
+}
+
+.photo-placeholder {
+  height: 240px;
+  border-radius: var(--radius-md);
+  background: var(--bg-soft);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-size: 13px;
+}

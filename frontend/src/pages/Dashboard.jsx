@@ -8,6 +8,7 @@ import {
   getReviewQueue,
   getSummary,
 } from "../api.js";
+import PhotoViewer from "./PhotoViewer.jsx";
 import {
   IconAlert,
   IconArrowRight,
@@ -117,6 +118,7 @@ export default function Dashboard({ navigate, onSummary }) {
   const [selectedDate, setSelectedDate] = useState("");
 
   const [reviewKind, setReviewKind] = useState("effect"); // "effect" | "medicine"
+  const [photoReport, setPhotoReport] = useState(null); // report whose photos are open
   const [reviewQueue, setReviewQueue] = useState({ count: 0, items: [] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -747,6 +749,11 @@ export default function Dashboard({ navigate, onSummary }) {
                       {r.channel}
                     </span>
                     {r.is_duplicate && <span className="tag tag-duplicate">Duplicate</span>}
+                    {r.photo_count > 0 && (
+                      <button type="button" className="tag tag-photo" onClick={() => setPhotoReport(r)}>
+                        {r.photo_count} {r.photo_count === 1 ? "photo" : "photos"}
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -845,6 +852,11 @@ export default function Dashboard({ navigate, onSummary }) {
                     <span className={`tag tag-channel ${r.channel === "synthetic" ? "synthetic" : ""}`}>
                       {r.channel}
                     </span>
+                    {r.photo_count > 0 && (
+                      <button type="button" className="tag tag-photo" onClick={() => setPhotoReport(r)}>
+                        {r.photo_count} {r.photo_count === 1 ? "photo" : "photos"}
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -852,6 +864,7 @@ export default function Dashboard({ navigate, onSummary }) {
           )}
         </div>
       </aside>
+      {photoReport && <PhotoViewer report={photoReport} onClose={() => setPhotoReport(null)} />}
     </div>
   );
 }

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { submitReport } from "../api.js";
+import { MAX_PHOTOS, preparePhoto } from "../photoUtils.js";
 import {
   IconArrowRight,
   IconCheck,
@@ -78,9 +79,49 @@ export default function Report({ sourceChannel = "web", navigate, isReviewer = f
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState(null);
+  const [photos, setPhotos] = useState([]); // [{ dataUrl, base64 }]
+  const [photoConsent, setPhotoConsent] = useState(false);
+  const [photoError, setPhotoError] = useState("");
+  const [preparingPhotos, setPreparingPhotos] = useState(false);
 
   const trimmedLen = text.trim().length;
-  const canSubmit = consent && trimmedLen >= 8 && !submitting;
+  const canSubmit =
+    consent &&
+    trimmedLen >= 8 &&
+    !submitting &&
+    !preparingPhotos &&
+    (photos.length === 0 || photoConsent);
+
+  const handlePhotoPick = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = ""; // allow picking the same file again later
+    if (files.length === 0) return;
+    setPhotoError("");
+    const room = MAX_PHOTOS - photos.length;
+    if (files.length > room) {
+      setPhotoError(`You can add up to ${MAX_PHOTOS} photos.`);
+    }
+    setPreparingPhotos(true);
+    const added = [];
+    for (const file of files.slice(0, Math.max(0, room))) {
+      try {
+        added.push(await preparePhoto(file));
+      } catch (err) {
+        setPhotoError(err.message);
+      }
+    }
+    setPhotos((prev) => [...prev, ...added].slice(0, MAX_PHOTOS));
+    setPreparingPhotos(false);
+  };
+
+  const removePhoto = (index) => {
+    setPhotos((prev) => {
+      const next = prev.filter((_, i) => i !== index);
+      if (next.length === 0) setPhotoConsent(false);
+      return next;
+    });
+    setPhotoError("");
+  };
 
   const handleExample = (ex) => {
     setMedicine(ex.medicine);
@@ -100,6 +141,10 @@ export default function Report({ sourceChannel = "web", navigate, isReviewer = f
       setError("Please describe what happened in at least 8 characters.");
       return;
     }
+    if (photos.length > 0 && !photoConsent) {
+      setError("Please tick the photo consent box, or remove the photos.");
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await submitReport({
@@ -107,8 +152,12 @@ export default function Report({ sourceChannel = "web", navigate, isReviewer = f
         medicine: medicine.trim() || "Don't know",
         text: text.trim(),
         channel: sourceChannel,
+        photos: photos.map((p) => p.base64),
+        photoConsent: photos.length > 0 && photoConsent,
       });
-      setResult(res.report);
+      setResult({ ...res.report, photo_error: res.photo_error });
+      setPhotos([]);
+      setPhotoConsent(false);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -198,6 +247,57 @@ export default function Report({ sourceChannel = "web", navigate, isReviewer = f
                 placeholder="Example: dolo lene ke baad thoda chakkar aa raha tha"
                 maxLength={2000}
               />
+            </div>
+
+            <div className="form-field">
+              <div className="form-label">
+                <span>Photos (optional)</span>
+                <span className="form-hint">
+                  {photos.length} / {MAX_PHOTOS}
+                </span>
+              </div>
+              <p className="form-hint photo-help">
+                Add a photo only if it helps show the side effect, for example a rash or
+                itching. Show only the affected skin. Do not include your face, your name or
+                any document.
+              </p>
+              <div className="photo-picker">
+                {photos.map((p, i) => (
+                  <div key={`photo-${i}`} className="photo-thumb">
+                    <img src={p.dataUrl} alt={`Photo ${i + 1} you added`} />
+                    <button type="button" className="photo-remove" onClick={() => removePhoto(i)}>
+                      Remove
+                    </button>
+                  </div>
+                ))}
+                {photos.length < MAX_PHOTOS && (
+                  <label className="photo-add">
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      onChange={handlePhotoPick}
+                      style={{ display: "none" }}
+                    />
+                    {preparingPhotos ? "Preparing..." : "Add photo"}
+                  </label>
+                )}
+              </div>
+              {photoError && <div className="error-banner" style={{ marginTop: 8 }}>{photoError}</div>}
+              {photos.length > 0 && (
+                <label className="consent-box" style={{ marginTop: 10 }}>
+                  <input
+                    type="checkbox"
+                    checked={photoConsent}
+                    onChange={(e) => setPhotoConsent(e.target.checked)}
+                  />
+                  <span>
+                    I agree that these photos may be stored privately for up to{" "}
+                    <strong>90 days</strong> and seen only by drug-safety reviewers. Location
+                    and camera details are removed.
+                  </span>
+                </label>
+              )}
             </div>
 
             <label className="consent-box">
@@ -306,6 +406,20 @@ export default function Report({ sourceChannel = "web", navigate, isReviewer = f
                   </p>
                 )}
               </div>
+
+              {(result.photo_count > 0 || result.photo_error) && (
+                <div className="result-row">
+                  <div className="result-label">Photos</div>
+                  {result.photo_error ? (
+                    <p className="card-subtitle" style={{ marginTop: 4 }}>{result.photo_error}</p>
+                  ) : (
+                    <p className="card-subtitle" style={{ marginTop: 4 }}>
+                      {result.photo_count} {result.photo_count === 1 ? "photo" : "photos"} saved
+                      privately. Only reviewers can see them, and they are deleted after 90 days.
+                    </p>
+                  )}
+                </div>
+              )}
 
               {result.negated_effects && result.negated_effects.length > 0 && (
                 <div className="result-row">

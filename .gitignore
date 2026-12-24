@@ -22,3 +22,4 @@ Thumbs.db
 .vscode/
 .idea/
 backend/data/indian_medicine_data.csv
+backend/uploads/

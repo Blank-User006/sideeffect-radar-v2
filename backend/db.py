@@ -137,6 +137,25 @@ def init_db(db_path: Path = DB_PATH) -> None:
             if "extractor" not in cols:
                 conn.execute("ALTER TABLE reports ADD COLUMN extractor TEXT")
 
+        id_type = "BIGSERIAL PRIMARY KEY" if is_postgres() else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        ref_type = "BIGINT" if is_postgres() else "INTEGER"
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS report_photos (
+                id {id_type},
+                report_id {ref_type} NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+                storage_key TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                delete_after TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_report ON report_photos(report_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_delete_after ON report_photos(delete_after)")
+
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_created_at ON reports(created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_medicine ON reports(medicine_standard)")
         conn.execute(
@@ -148,10 +167,11 @@ def clear_all_reports(db_path: Path = DB_PATH) -> None:
     """Remove all report rows (used by admin reseed / --reset)."""
     with get_connection(db_path) as conn:
         if is_postgres():
-            conn.execute("TRUNCATE TABLE reports RESTART IDENTITY")
+            conn.execute("TRUNCATE TABLE report_photos, reports RESTART IDENTITY")
         else:
+            conn.execute("DELETE FROM report_photos")
             conn.execute("DELETE FROM reports")
-            conn.execute("DELETE FROM sqlite_sequence WHERE name='reports'")
+            conn.execute("DELETE FROM sqlite_sequence WHERE name IN ('reports', 'report_photos')")
 
 
 def count_reports(db_path: Path = DB_PATH) -> int:
@@ -364,7 +384,7 @@ def list_reports(
 
     with get_connection(db_path) as conn:
         rows = conn.execute(sql, params).fetchall()
-    return [_row_to_dict(r) for r in rows]
+        return _attach_photo_counts(conn, [_row_to_dict(r) for r in rows])
 
 
 REVIEW_KINDS = {
@@ -392,7 +412,99 @@ def list_review_queue(kind: str, limit: int = 20, db_path: Path = DB_PATH) -> di
             """,
             [limit],
         ).fetchall()
-    return {"kind": kind, "count": int(count_row["n"] or 0), "items": [_row_to_dict(r) for r in rows]}
+        items = _attach_photo_counts(conn, [_row_to_dict(r) for r in rows])
+    return {"kind": kind, "count": int(count_row["n"] or 0), "items": items}
+
+
+# ---------------------------------------------------------------------------
+# Report photos (files live in photo storage; the database keeps a reference)
+# ---------------------------------------------------------------------------
+def photo_retention_days() -> int:
+    try:
+        return max(1, int(os.environ.get("PHOTO_RETENTION_DAYS", "90")))
+    except ValueError:
+        return 90
+
+
+def add_photo(
+    report_id: int, storage_key: str, size_bytes: int, width: int, height: int, db_path: Path = DB_PATH
+) -> int:
+    now = datetime.now(timezone.utc)
+    p = _ph()
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            f"""
+            INSERT INTO report_photos (report_id, storage_key, size_bytes, width, height, created_at, delete_after)
+            VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})
+            {"RETURNING id" if is_postgres() else ""}
+            """,
+            [report_id, storage_key, size_bytes, width, height, format_utc(now),
+             format_utc(now + timedelta(days=photo_retention_days()))],
+        )
+        return int(cur.fetchone()["id"]) if is_postgres() else int(cur.lastrowid)
+
+
+def list_photos(report_id: int, db_path: Path = DB_PATH) -> list[dict[str, Any]]:
+    p = _ph()
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            f"""SELECT id, report_id, size_bytes, width, height, created_at, delete_after
+                FROM report_photos WHERE report_id = {p} ORDER BY id""",
+            [report_id],
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_photo(photo_id: int, db_path: Path = DB_PATH) -> dict[str, Any] | None:
+    p = _ph()
+    with get_connection(db_path) as conn:
+        row = conn.execute(f"SELECT * FROM report_photos WHERE id = {p}", [photo_id]).fetchone()
+    return dict(row) if row else None
+
+
+def expired_photos(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
+    p = _ph()
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT id, storage_key FROM report_photos WHERE delete_after < {p}",
+            [format_utc(datetime.now(timezone.utc))],
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def all_photo_keys(db_path: Path = DB_PATH) -> list[str]:
+    with get_connection(db_path) as conn:
+        try:
+            rows = conn.execute("SELECT storage_key FROM report_photos").fetchall()
+        except Exception:
+            return []
+    return [r["storage_key"] for r in rows]
+
+
+def delete_photo_rows(photo_ids: list[int], db_path: Path = DB_PATH) -> None:
+    if not photo_ids:
+        return
+    p = _ph()
+    with get_connection(db_path) as conn:
+        conn.execute(
+            f"DELETE FROM report_photos WHERE id IN ({', '.join([p] * len(photo_ids))})", photo_ids
+        )
+
+
+def _attach_photo_counts(conn: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not items:
+        return items
+    p = _ph()
+    ids = [it["id"] for it in items]
+    rows = conn.execute(
+        f"""SELECT report_id, COUNT(*) AS n FROM report_photos
+            WHERE report_id IN ({', '.join([p] * len(ids))}) GROUP BY report_id""",
+        ids,
+    ).fetchall()
+    counts = {int(r["report_id"]): int(r["n"]) for r in rows}
+    for it in items:
+        it["photo_count"] = counts.get(int(it["id"]), 0)
+    return items
 
 
 def list_medicines(db_path: Path = DB_PATH) -> list[dict[str, Any]]:

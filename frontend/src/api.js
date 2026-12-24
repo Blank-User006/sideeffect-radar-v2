@@ -177,13 +177,32 @@ export function getDictionary() {
   return fetchJson("/api/dictionary");
 }
 
-export function submitReport({ consent, medicine, text, channel }) {
+export function submitReport({ consent, medicine, text, channel, photos = [], photoConsent = false }) {
   const deviceId = getAnonDeviceId();
   const headers = { "Content-Type": "application/json" };
   if (deviceId) headers["X-Device-Id"] = deviceId;
   return fetchJson("/api/reports", {
     method: "POST",
     headers,
-    body: JSON.stringify({ consent, medicine, text, channel }),
+    body: JSON.stringify({ consent, medicine, text, channel, photos, photo_consent: photoConsent }),
   });
+}
+
+// ---- Report photos (reviewers only) ----
+export function getReportPhotos(reportId) {
+  return fetchJson(`/api/reports/${encodeURIComponent(reportId)}/photos`);
+}
+
+// Fetches one photo with the reviewer passcode and returns a temporary in-memory URL
+export async function fetchPhotoObjectUrl(photoId) {
+  const key = getReviewerKey();
+  const res = await fetch(`${API_BASE}/api/photos/${encodeURIComponent(photoId)}`, {
+    headers: key ? { "X-Reviewer-Key": key } : {},
+  });
+  if (res.status === 401) {
+    if (key) clearReviewerKey();
+    throw new Error("Please log in again as a reviewer.");
+  }
+  if (!res.ok) throw new Error("Photo could not be loaded.");
+  return URL.createObjectURL(await res.blob());
 }

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import asyncio
 import logging
 import os
 import secrets
@@ -24,7 +25,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
@@ -34,12 +35,14 @@ try:
     from .load_synthetic import load_synthetic_data
     from .muril_extractor import get_muril, init_muril
     from . import medicine_list
+    from . import photos
 except ImportError:
     import db  # type: ignore[no-redef]
     from extractor import extract_report, list_dictionary_summary  # type: ignore[no-redef]
     from load_synthetic import load_synthetic_data  # type: ignore[no-redef]
     from muril_extractor import get_muril, init_muril  # type: ignore[no-redef]
     import medicine_list  # type: ignore[no-redef]
+    import photos  # type: ignore[no-redef]
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("sideeffect_radar.api")
@@ -291,7 +294,21 @@ async def lifespan(_app: FastAPI):
         logger.info("Empty database detected on startup; loading synthetic demo data.")
         load_synthetic_data(reset=False)
     init_muril()
+    logger.info("Photo storage: %s", photos.mode())
+    cleanup_task = asyncio.create_task(_photo_cleanup_loop())
     yield
+    cleanup_task.cancel()
+
+
+async def _photo_cleanup_loop() -> None:
+    """Delete photos past their delete date: shortly after startup, then every 6 hours."""
+    await asyncio.sleep(10)
+    while True:
+        try:
+            await asyncio.to_thread(photos.cleanup_expired)
+        except Exception as exc:
+            logger.warning("Photo cleanup failed: %s", exc)
+        await asyncio.sleep(6 * 3600)
 
 
 app = FastAPI(
@@ -319,6 +336,9 @@ class ReportCreate(BaseModel):
     medicine: str = Field(default="Don't know", max_length=120)
     text: str = Field(..., min_length=1, max_length=2000)
     channel: Literal["web", "qr", "google_form", "synthetic"] = "web"
+    # Optional photos (base64 JPG/PNG/WEBP, up to 2) with their own consent tick
+    photos: list[str] = Field(default_factory=list, max_length=2)
+    photo_consent: bool = False
 
     @field_validator("consent")
     @classmethod
@@ -366,8 +386,19 @@ def _handle_create_report(
     text: str,
     channel: str,
     request: Request,
+    photos_b64: list[str] | None = None,
+    photo_consent: bool = False,
 ) -> dict[str, Any]:
     _check_rate_limit(request)
+    # Check photos before saving anything, so a bad photo never half-saves a report
+    processed: list[tuple[bytes, int, int]] = []
+    if photos_b64:
+        if photos.mode() == "off":
+            raise HTTPException(status_code=503, detail="Photo upload is not available right now. Please send the report without photos.")
+        try:
+            processed = photos.validate_upload(photos_b64, photo_consent)
+        except photos.PhotoError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     extracted = extract_hybrid(text, medicine)
     saved = db.save_report(
         extracted=extracted,
@@ -376,8 +407,17 @@ def _handle_create_report(
         consent=consent,
         is_synthetic=(channel == "synthetic"),
     )
+    photo_error = None
+    saved["photo_count"] = 0
+    if processed:
+        try:
+            saved["photo_count"] = photos.save_for_report(int(saved["id"]), processed)
+        except Exception as exc:
+            logger.warning("Saving photos for report %s failed: %s", saved["id"], exc)
+            photo_error = "Your report was saved, but the photos could not be stored."
     return {
         "report": saved,
+        "photo_error": photo_error,
         "extractor": saved.get("extractor") or extracted["extractor"],
         "disclaimer": "Anonymous report saved. Flags patterns for human expert review. Not medical advice.",
     }
@@ -393,6 +433,8 @@ def health() -> dict[str, Any]:
         "muril": muril.status,
         "medicine_list": medicine_list.status(),
         "reviewer_lock": _reviewer_mode(),
+        "photos": photos.mode(),
+        "photo_retention_days": db.photo_retention_days(),
         "model_load_time_seconds": muril.load_time_seconds,
     }
 
@@ -411,6 +453,8 @@ def create_report(payload: ReportCreate, request: Request) -> dict[str, Any]:
         text=payload.text,
         channel=payload.channel,
         request=request,
+        photos_b64=payload.photos,
+        photo_consent=payload.photo_consent,
     )
 
 
@@ -434,7 +478,7 @@ def admin_reseed(request: Request) -> dict[str, Any]:
     supplied = request.headers.get("x-admin-key", "").strip()
     if not supplied or not hmac.compare_digest(supplied, expected):
         raise HTTPException(status_code=403, detail="Invalid admin key.")
-    stats = load_synthetic_data(reset=True)
+    stats = load_synthetic_data(reset=True)  # also deletes stored photos
     return {"status": "reseeded", "stats": stats}
 
 
@@ -465,6 +509,26 @@ def get_review_queue(
 ) -> dict[str, Any]:
     """Reports the system could not fully read: no side effect found, or medicine not in the list."""
     return db.list_review_queue(kind=kind, limit=limit)
+
+
+@app.get("/api/reports/{report_id}/photos", dependencies=REVIEWER_ONLY)
+def get_report_photos(report_id: int) -> dict[str, Any]:
+    """List a report's photos (reviewers only). The images come from /api/photos/{id}."""
+    return {"items": db.list_photos(report_id)}
+
+
+@app.get("/api/photos/{photo_id}", dependencies=REVIEWER_ONLY)
+def get_photo_file(photo_id: int) -> Response:
+    """One photo, fetched through the backend so storage is never public (reviewers only)."""
+    try:
+        data = photos.read_photo(photo_id)
+    except Exception as exc:
+        logger.warning("Reading photo %s failed: %s", photo_id, exc)
+        raise HTTPException(status_code=502, detail="Photo could not be loaded.") from exc
+    if data is None:
+        raise HTTPException(status_code=404, detail="Photo not found.")
+    return Response(content=data, media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/api/medicines", dependencies=REVIEWER_ONLY)

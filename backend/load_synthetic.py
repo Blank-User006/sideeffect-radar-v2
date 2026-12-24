@@ -37,6 +37,15 @@ DEMO_SPIKE_ROWS: list[tuple[float, str, str]] = [
 def load_synthetic_data(tsv_path: Path = TSV_PATH, db_path: Path = db.DB_PATH, reset: bool = False) -> dict:
     db.init_db(db_path)
     if reset:
+        # Remove stored photo files too, not just their database rows
+        try:
+            try:
+                from . import photos
+            except ImportError:
+                import photos  # type: ignore[no-redef]
+            photos.delete_stored(db.all_photo_keys(db_path))
+        except Exception as exc:  # never block a reseed because of photo storage
+            print(f"Warning: could not delete stored photos: {exc}")
         db.clear_all_reports(db_path)
 
     if not tsv_path.is_file():

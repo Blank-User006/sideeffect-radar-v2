@@ -115,6 +115,31 @@ Measured on Linux: about 320 MB memory for the whole running server (MuRIL model
 
 ---
 
+## Report photos (optional)
+
+People can add up to **2 photos** to a report, for visible effects such as a rash or itching.
+
+- Optional, with its **own consent tick** separate from the report consent.
+- Every photo is shrunk (longest side 1600 px) and re-encoded as a new JPEG, in the browser and again on the server. This removes EXIF data such as **GPS location** and camera details.
+- Accepted: JPG, PNG, WEBP (phones' HEIC photos are converted in the browser). Up to 8 MB each after preparation.
+- **Never public.** Reviewers open them from the dashboard (the "1 photo" / "2 photos" tag) after the passcode. The backend fetches each photo from storage, so no storage link is ever shown.
+- **Deleted automatically** after `PHOTO_RETENTION_DAYS` (default 90): the server checks shortly after starting and every 6 hours. Admin reseed also deletes all photos.
+- The app does not analyse photos; they are for the human reviewer.
+
+Where photos are stored:
+
+| Where v2 runs | Photo files | Database |
+|---|---|---|
+| Laptop (SQLite, no Supabase settings) | `backend/uploads/` (ignored by git) | `report_photos` table: report id, storage name, size, delete date |
+| Deployed with `SUPABASE_URL` + `SUPABASE_SERVICE_KEY` | Private Supabase Storage bucket `report-photos` | same table in Supabase Postgres |
+| Deployed without those settings | Photo upload is turned off (reports still work) | |
+
+Supabase setup for photos: **Storage -> New bucket**, name `report-photos`, **Public bucket: off**. Then add `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` on Render. `/api/health` shows `photos`: `supabase`, `local` or `off`.
+
+API: `POST /api/reports` accepts `photos` (list of base64 images, up to 2) and `photo_consent: true`. Reviewers: `GET /api/reports/{id}/photos` and `GET /api/photos/{photo_id}`.
+
+---
+
 ## Medicine list
 
 Medicines are found in this order:
@@ -172,6 +197,10 @@ Environment variables:
 | `ADMIN_KEY` | a long random string (protects `POST /api/admin/reseed`) |
 | `FORM_KEY` | a long random string (Google Form script sends it as `X-Form-Key`) |
 | `REVIEWER_KEY` | the reviewer passcode for the dashboard (long, not shared publicly) |
+| `SUPABASE_URL` | Supabase **Project URL** (Project Settings -> Data API), e.g. `https://abcd.supabase.co` |
+| `SUPABASE_SERVICE_KEY` | Supabase **secret key** (`sb_secret_...`) or the legacy `service_role` key. Server only, never in the frontend |
+| `PHOTO_BUCKET` | optional, default `report-photos` |
+| `PHOTO_RETENTION_DAYS` | optional, default `90` |
 | `USE_MURIL` | `1` |
 | `RATE_LIMIT` | optional, reports per minute per network/device (default 15) |
 
