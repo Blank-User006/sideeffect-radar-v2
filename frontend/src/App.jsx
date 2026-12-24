@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { getSummary } from "./api.js";
+import { getSummary, subscribeSlowServer } from "./api.js";
 import {
   IconAbout,
   IconAlert,
@@ -21,7 +21,7 @@ function getRouteFromLocation() {
 function getSourceParam() {
   try {
     const params = new URLSearchParams(window.location.search);
-    const src = (params.get("source") || "").toLowerCase();
+    const src = (params.get("source") || params.get("channel") || "").toLowerCase();
     if (src === "qr" || src === "google_form" || src === "web") return src;
     return "web";
   } catch {
@@ -33,6 +33,11 @@ export default function App() {
   const [route, setRoute] = useState(() => getRouteFromLocation());
   const [sourceParam, setSourceParam] = useState(() => getSourceParam());
   const [alertCount, setAlertCount] = useState(0);
+  const [serverWaking, setServerWaking] = useState(false);
+
+  useEffect(() => {
+    return subscribeSlowServer(setServerWaking);
+  }, []);
 
   useEffect(() => {
     const onPop = () => {
@@ -129,6 +134,11 @@ export default function App() {
       </aside>
 
       <main className="main-area">
+        {serverWaking && (
+          <p className="header-subtitle" role="status" style={{ padding: "10px 20px 0" }}>
+            Starting the server, this can take up to a minute.
+          </p>
+        )}
         {route === "/" && <Dashboard navigate={navigate} onSummary={setAlertCount} />}
         {route === "/report" && <Report sourceChannel={sourceParam} navigate={navigate} />}
         {route === "/alerts" && <Alerts navigate={navigate} />}

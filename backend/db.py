@@ -1,12 +1,16 @@
-"""SQLite storage and analytics queries for SideEffect Radar v2.
+"""Dual-mode storage and analytics layer for SideEffect Radar v2.
+
+- Uses local SQLite when DATABASE_URL is not set (laptop dev).
+- Uses Supabase Postgres (psycopg[binary]) when DATABASE_URL is set (Render deploy).
 
 Privacy guarantee: no names, emails, phones, locations, IP addresses, or device IDs
-are ever written to this database.
+are ever written to the database.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -18,51 +22,142 @@ ALLOWED_CHANNELS = ("web", "qr", "google_form", "synthetic")
 DUPLICATE_WINDOW_MINUTES = 10
 
 
+def _database_url() -> str:
+    raw = os.environ.get("DATABASE_URL", "").strip()
+    if raw.startswith("postgres://"):
+        raw = "postgresql://" + raw[len("postgres://") :]
+    return raw
+
+
+def is_postgres() -> bool:
+    return bool(_database_url())
+
+
+def backend_name() -> str:
+    return "postgres" if is_postgres() else "sqlite"
+
+
+def _ph() -> str:
+    """SQL parameter placeholder for the active database engine."""
+    return "%s" if is_postgres() else "?"
+
+
+def _effects_len_sql() -> str:
+    if is_postgres():
+        return "jsonb_array_length(effects_json::jsonb)"
+    return "json_array_length(effects_json)"
+
+
 @contextmanager
-def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(str(db_path), timeout=15.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON;")
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+def get_connection(db_path: Path = DB_PATH) -> Iterator[Any]:
+    url = _database_url()
+    if url:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        conn = psycopg.connect(url, row_factory=dict_row, connect_timeout=15)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    else:
+        conn = sqlite3.connect(str(db_path), timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def init_db(db_path: Path = DB_PATH) -> None:
     with get_connection(db_path) as conn:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS reports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                consent INTEGER NOT NULL CHECK (consent = 1),
-                medicine_raw TEXT NOT NULL,
-                medicine_standard TEXT NOT NULL,
-                medicine_source TEXT NOT NULL,
-                text_raw TEXT NOT NULL,
-                text_normalized TEXT NOT NULL,
-                effects_json TEXT NOT NULL,
-                negated_json TEXT NOT NULL,
-                no_reaction INTEGER NOT NULL DEFAULT 0,
-                recognised INTEGER NOT NULL DEFAULT 0,
-                channel TEXT NOT NULL CHECK (channel IN ('web', 'qr', 'google_form', 'synthetic')),
-                is_synthetic INTEGER NOT NULL DEFAULT 0,
-                is_duplicate INTEGER NOT NULL DEFAULT 0,
-                duplicate_of INTEGER REFERENCES reports(id),
-                artifacts_removed_json TEXT NOT NULL DEFAULT '[]'
+        if is_postgres():
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS reports (
+                    id BIGSERIAL PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    consent INTEGER NOT NULL CHECK (consent = 1),
+                    medicine_raw TEXT NOT NULL,
+                    medicine_standard TEXT NOT NULL,
+                    medicine_source TEXT NOT NULL,
+                    text_raw TEXT NOT NULL,
+                    text_normalized TEXT NOT NULL,
+                    effects_json TEXT NOT NULL,
+                    negated_json TEXT NOT NULL,
+                    no_reaction INTEGER NOT NULL DEFAULT 0,
+                    recognised INTEGER NOT NULL DEFAULT 0,
+                    channel TEXT NOT NULL CHECK (channel IN ('web', 'qr', 'google_form', 'synthetic')),
+                    is_synthetic INTEGER NOT NULL DEFAULT 0,
+                    is_duplicate INTEGER NOT NULL DEFAULT 0,
+                    duplicate_of BIGINT REFERENCES reports(id),
+                    artifacts_removed_json TEXT NOT NULL DEFAULT '[]',
+                    extractor TEXT
+                )
+                """
             )
-            """
-        )
+            # Safe migration for existing tables created before MuRIL was added
+            conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS extractor TEXT")
+        else:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    consent INTEGER NOT NULL CHECK (consent = 1),
+                    medicine_raw TEXT NOT NULL,
+                    medicine_standard TEXT NOT NULL,
+                    medicine_source TEXT NOT NULL,
+                    text_raw TEXT NOT NULL,
+                    text_normalized TEXT NOT NULL,
+                    effects_json TEXT NOT NULL,
+                    negated_json TEXT NOT NULL,
+                    no_reaction INTEGER NOT NULL DEFAULT 0,
+                    recognised INTEGER NOT NULL DEFAULT 0,
+                    channel TEXT NOT NULL CHECK (channel IN ('web', 'qr', 'google_form', 'synthetic')),
+                    is_synthetic INTEGER NOT NULL DEFAULT 0,
+                    is_duplicate INTEGER NOT NULL DEFAULT 0,
+                    duplicate_of INTEGER REFERENCES reports(id),
+                    artifacts_removed_json TEXT NOT NULL DEFAULT '[]',
+                    extractor TEXT
+                )
+                """
+            )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(reports)").fetchall()}
+            if "extractor" not in cols:
+                conn.execute("ALTER TABLE reports ADD COLUMN extractor TEXT")
+
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_created_at ON reports(created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_medicine ON reports(medicine_standard)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_dup_lookup ON reports(text_normalized, medicine_standard, created_at)")
-        conn.commit()
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_reports_dup_lookup ON reports(text_normalized, medicine_standard, created_at)"
+        )
+
+
+def clear_all_reports(db_path: Path = DB_PATH) -> None:
+    """Remove all report rows (used by admin reseed / --reset)."""
+    with get_connection(db_path) as conn:
+        if is_postgres():
+            conn.execute("TRUNCATE TABLE reports RESTART IDENTITY")
+        else:
+            conn.execute("DELETE FROM reports")
+            conn.execute("DELETE FROM sqlite_sequence WHERE name='reports'")
+
+
+def count_reports(db_path: Path = DB_PATH) -> int:
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM reports").fetchone()
+        return int(row["cnt"] or 0)
 
 
 def format_utc(dt: datetime) -> str:
@@ -82,7 +177,7 @@ def parse_utc(value: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+def _row_to_dict(row: Any) -> dict[str, Any]:
     return {
         "id": row["id"],
         "created_at": row["created_at"],
@@ -99,11 +194,12 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "is_duplicate": bool(row["is_duplicate"]),
         "duplicate_of": row["duplicate_of"],
         "artifacts_removed": json.loads(row["artifacts_removed_json"]),
+        "extractor": row["extractor"] if "extractor" in row.keys() else None,
     }
 
 
 def _save_report_with_conn(
-    conn: sqlite3.Connection,
+    conn: Any,
     extracted: dict[str, Any],
     text_raw: str,
     channel: str,
@@ -116,17 +212,18 @@ def _save_report_with_conn(
     if channel not in ALLOWED_CHANNELS:
         raise ValueError(f"Invalid channel: {channel}")
 
+    p = _ph()
     now_dt = created_at or datetime.now(timezone.utc)
     created_str = format_utc(now_dt)
     window_start = format_utc(now_dt - timedelta(minutes=DUPLICATE_WINDOW_MINUTES))
 
     dup_row = conn.execute(
-        """
+        f"""
         SELECT id FROM reports
-        WHERE text_normalized = ?
-          AND medicine_standard = ?
-          AND created_at >= ?
-          AND created_at <= ?
+        WHERE text_normalized = {p}
+          AND medicine_standard = {p}
+          AND created_at >= {p}
+          AND created_at <= {p}
         ORDER BY created_at ASC
         LIMIT 1
         """,
@@ -140,37 +237,56 @@ def _save_report_with_conn(
 
     is_duplicate = 1 if dup_row else 0
     duplicate_of = int(dup_row["id"]) if dup_row else None
+    extractor_name = extracted.get("extractor") or "dictionary"
+
+    params = (
+        created_str,
+        1,
+        extracted["medicine_raw"],
+        extracted["medicine_standard"],
+        extracted["medicine_source"],
+        text_raw.strip(),
+        extracted["text_normalized"],
+        json.dumps(extracted["effects"], ensure_ascii=False),
+        json.dumps(extracted["negated_effects"], ensure_ascii=False),
+        1 if extracted["no_reaction"] else 0,
+        1 if extracted["recognised"] else 0,
+        channel,
+        1 if is_synthetic or channel == "synthetic" else 0,
+        is_duplicate,
+        duplicate_of,
+        json.dumps(extracted.get("artifacts_removed", []), ensure_ascii=False),
+        extractor_name,
+    )
+
+    if is_postgres():
+        row = conn.execute(
+            f"""
+            INSERT INTO reports (
+                created_at, consent, medicine_raw, medicine_standard, medicine_source,
+                text_raw, text_normalized, effects_json, negated_json,
+                no_reaction, recognised, channel, is_synthetic, is_duplicate,
+                duplicate_of, artifacts_removed_json, extractor
+            ) VALUES ({', '.join([p] * 17)})
+            RETURNING *
+            """,
+            params,
+        ).fetchone()
+        return _row_to_dict(row)
 
     cur = conn.execute(
-        """
+        f"""
         INSERT INTO reports (
             created_at, consent, medicine_raw, medicine_standard, medicine_source,
             text_raw, text_normalized, effects_json, negated_json,
             no_reaction, recognised, channel, is_synthetic, is_duplicate,
-            duplicate_of, artifacts_removed_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            duplicate_of, artifacts_removed_json, extractor
+        ) VALUES ({', '.join([p] * 17)})
         """,
-        (
-            created_str,
-            1,
-            extracted["medicine_raw"],
-            extracted["medicine_standard"],
-            extracted["medicine_source"],
-            text_raw.strip(),
-            extracted["text_normalized"],
-            json.dumps(extracted["effects"], ensure_ascii=False),
-            json.dumps(extracted["negated_effects"], ensure_ascii=False),
-            1 if extracted["no_reaction"] else 0,
-            1 if extracted["recognised"] else 0,
-            channel,
-            1 if is_synthetic or channel == "synthetic" else 0,
-            is_duplicate,
-            duplicate_of,
-            json.dumps(extracted["artifacts_removed"], ensure_ascii=False),
-        ),
+        params,
     )
     new_id = cur.lastrowid
-    row = conn.execute("SELECT * FROM reports WHERE id = ?", (new_id,)).fetchone()
+    row = conn.execute(f"SELECT * FROM reports WHERE id = {p}", (new_id,)).fetchone()
     return _row_to_dict(row)
 
 
@@ -182,12 +298,34 @@ def save_report(
     created_at: datetime | None = None,
     is_synthetic: bool = False,
     db_path: Path = DB_PATH,
-    conn: sqlite3.Connection | None = None,
+    conn: Any | None = None,
 ) -> dict[str, Any]:
     if conn is not None:
         return _save_report_with_conn(conn, extracted, text_raw, channel, consent, created_at, is_synthetic)
     with get_connection(db_path) as local_conn:
         return _save_report_with_conn(local_conn, extracted, text_raw, channel, consent, created_at, is_synthetic)
+
+
+def bulk_insert_reports(rows: list[tuple[Any, ...]], db_path: Path = DB_PATH) -> int:
+    """Bulk-insert pre-processed report tuples using executemany."""
+    if not rows:
+        return 0
+    p = _ph()
+    sql = f"""
+        INSERT INTO reports (
+            created_at, consent, medicine_raw, medicine_standard, medicine_source,
+            text_raw, text_normalized, effects_json, negated_json,
+            no_reaction, recognised, channel, is_synthetic, is_duplicate,
+            duplicate_of, artifacts_removed_json, extractor
+        ) VALUES ({', '.join([p] * 17)})
+    """
+    with get_connection(db_path) as conn:
+        if is_postgres():
+            with conn.cursor() as cur:
+                cur.executemany(sql, rows)
+        else:
+            conn.executemany(sql, rows)
+    return len(rows)
 
 
 def list_reports(
@@ -199,17 +337,18 @@ def list_reports(
     include_duplicates: bool = True,
     db_path: Path = DB_PATH,
 ) -> list[dict[str, Any]]:
+    p = _ph()
     clauses: list[str] = []
     params: list[Any] = []
 
     if date:
-        clauses.append("substr(created_at, 1, 10) = ?")
+        clauses.append(f"substr(created_at, 1, 10) = {p}")
         params.append(date)
     if medicine:
-        clauses.append("medicine_standard = ?")
+        clauses.append(f"medicine_standard = {p}")
         params.append(medicine)
     if channel:
-        clauses.append("channel = ?")
+        clauses.append(f"channel = {p}")
         params.append(channel)
     if not include_duplicates:
         clauses.append("is_duplicate = 0")
@@ -219,7 +358,7 @@ def list_reports(
         SELECT * FROM reports
         {where_sql}
         ORDER BY created_at DESC, id DESC
-        LIMIT ? OFFSET ?
+        LIMIT {p} OFFSET {p}
     """
     params.extend([limit, offset])
 
@@ -229,13 +368,14 @@ def list_reports(
 
 
 def list_medicines(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
+    eff_len = _effects_len_sql()
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT
                 medicine_standard AS medicine,
                 COUNT(*) AS report_count,
-                SUM(CASE WHEN json_array_length(effects_json) > 0 THEN 1 ELSE 0 END) AS with_effects_count,
+                SUM(CASE WHEN {eff_len} > 0 THEN 1 ELSE 0 END) AS with_effects_count,
                 SUM(CASE WHEN no_reaction = 1 THEN 1 ELSE 0 END) AS no_reaction_count,
                 MAX(created_at) AS latest_report_at
             FROM reports
@@ -252,13 +392,14 @@ def get_effects_last_30_days(
     reference_now: datetime | None = None,
     db_path: Path = DB_PATH,
 ) -> list[dict[str, Any]]:
+    p = _ph()
     now = reference_now or datetime.now(timezone.utc)
     cutoff = format_utc(now - timedelta(days=30))
 
-    clauses = ["is_duplicate = 0", "created_at >= ?"]
+    clauses = ["is_duplicate = 0", f"created_at >= {p}"]
     params: list[Any] = [cutoff]
     if medicine:
-        clauses.append("medicine_standard = ?")
+        clauses.append(f"medicine_standard = {p}")
         params.append(medicine)
 
     sql = f"SELECT medicine_standard, effects_json FROM reports WHERE {' AND '.join(clauses)}"
@@ -284,6 +425,7 @@ def get_spike_alerts(
     db_path: Path = DB_PATH,
 ) -> list[dict[str, Any]]:
     """Spike rule: >= 3 non-duplicate reports in last 24h AND > 2x daily avg of prev 14 days."""
+    p = _ph()
     now = reference_now or datetime.now(timezone.utc)
     start_24h = format_utc(now - timedelta(hours=24))
     start_prev_14d = format_utc(now - timedelta(days=15))
@@ -294,13 +436,13 @@ def get_spike_alerts(
 
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT medicine_standard, effects_json, created_at
             FROM reports
             WHERE is_duplicate = 0
               AND medicine_standard != 'Unknown'
-              AND created_at >= ?
-              AND created_at <= ?
+              AND created_at >= {p}
+              AND created_at <= {p}
             """,
             (start_prev_14d, end_now),
         ).fetchall()
@@ -370,13 +512,14 @@ def get_daily_counts(
     medicine: str | None = None,
     db_path: Path = DB_PATH,
 ) -> list[dict[str, Any]]:
+    p = _ph()
     clauses = ["is_duplicate = 0"]
     params: list[Any] = []
     if month:
-        clauses.append("substr(created_at, 1, 7) = ?")
+        clauses.append(f"substr(created_at, 1, 7) = {p}")
         params.append(month)
     if medicine:
-        clauses.append("medicine_standard = ?")
+        clauses.append(f"medicine_standard = {p}")
         params.append(medicine)
 
     sql = f"""
@@ -395,10 +538,11 @@ def get_monthly_counts(
     medicine: str | None = None,
     db_path: Path = DB_PATH,
 ) -> list[dict[str, Any]]:
+    p = _ph()
     clauses = ["is_duplicate = 0"]
     params: list[Any] = []
     if medicine:
-        clauses.append("medicine_standard = ?")
+        clauses.append(f"medicine_standard = {p}")
         params.append(medicine)
 
     sql = f"""
@@ -417,15 +561,16 @@ def get_summary(
     reference_now: datetime | None = None,
     db_path: Path = DB_PATH,
 ) -> dict[str, Any]:
+    eff_len = _effects_len_sql()
     with get_connection(db_path) as conn:
         row = conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS total_all,
                 SUM(CASE WHEN is_duplicate = 0 THEN 1 ELSE 0 END) AS total_non_duplicate,
                 SUM(CASE WHEN is_duplicate = 1 THEN 1 ELSE 0 END) AS duplicate_count,
-                SUM(CASE WHEN is_duplicate = 0 AND json_array_length(effects_json) > 0 THEN 1 ELSE 0 END) AS with_effect_count,
-                SUM(CASE WHEN is_duplicate = 0 AND no_reaction = 1 AND json_array_length(effects_json) = 0 THEN 1 ELSE 0 END) AS no_reaction_count,
+                SUM(CASE WHEN is_duplicate = 0 AND {eff_len} > 0 THEN 1 ELSE 0 END) AS with_effect_count,
+                SUM(CASE WHEN is_duplicate = 0 AND no_reaction = 1 AND {eff_len} = 0 THEN 1 ELSE 0 END) AS no_reaction_count,
                 SUM(CASE WHEN is_duplicate = 0 AND recognised = 0 THEN 1 ELSE 0 END) AS unrecognised_count,
                 SUM(CASE WHEN is_synthetic = 1 THEN 1 ELSE 0 END) AS synthetic_count,
                 MAX(created_at) AS latest_report_at

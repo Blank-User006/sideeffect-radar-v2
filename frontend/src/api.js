@@ -1,4 +1,20 @@
 const DEVICE_KEY = "sideeffect_radar_anon_device_id";
+const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
+const SLOW_REQUEST_MS = 5000;
+
+let activeSlowCount = 0;
+const slowListeners = new Set();
+
+function notifySlowListeners() {
+  const isSlow = activeSlowCount > 0;
+  slowListeners.forEach((fn) => fn(isSlow));
+}
+
+export function subscribeSlowServer(listener) {
+  slowListeners.add(listener);
+  listener(activeSlowCount > 0);
+  return () => slowListeners.delete(listener);
+}
 
 function getAnonDeviceId() {
   try {
@@ -15,8 +31,26 @@ function getAnonDeviceId() {
   }
 }
 
-async function fetchJson(url, options = {}) {
-  const res = await fetch(url, options);
+async function fetchJson(path, options = {}) {
+  const url = `${API_BASE}${path}`;
+  let markedSlow = false;
+  const timer = window.setTimeout(() => {
+    markedSlow = true;
+    activeSlowCount += 1;
+    notifySlowListeners();
+  }, SLOW_REQUEST_MS);
+
+  let res;
+  try {
+    res = await fetch(url, options);
+  } finally {
+    window.clearTimeout(timer);
+    if (markedSlow) {
+      activeSlowCount = Math.max(0, activeSlowCount - 1);
+      notifySlowListeners();
+    }
+  }
+
   let data = null;
   try {
     data = await res.json();

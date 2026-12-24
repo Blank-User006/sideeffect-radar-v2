@@ -1,40 +1,92 @@
 """FastAPI backend for SideEffect Radar v2.
 
-Run on Windows:
-    py -m uvicorn backend.main:app --reload --port 8000
+Supports:
+- Local SQLite (default) or Supabase Postgres (via DATABASE_URL).
+- Hybrid extraction: rule-based dictionary + compressed MuRIL ONNX model (USE_MURIL=1 default).
+- Running from repo root (`py -3.12 -m uvicorn backend.main:app --port 8000`) OR from
+  inside backend/ (`python -m uvicorn main:app --host 0.0.0.0 --port $PORT` on Render).
 
 Privacy rules:
-- Consent (18+) is strictly required on report submission.
+- Consent (18+) is required on report submission.
 - No names, emails, phones, locations, IP addresses, or device IDs are stored or logged.
-- Per-device rate limiting uses an in-memory HMAC digest with an ephemeral startup salt.
+- Rate limiting uses in-memory HMAC digests with an ephemeral startup salt.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
+import os
 import secrets
 import time
 from collections import deque
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
-from . import db
-from .extractor import extract_report, list_dictionary_summary
+try:
+    from . import db
+    from .extractor import extract_report, list_dictionary_summary
+    from .load_synthetic import load_synthetic_data
+    from .muril_extractor import get_muril, init_muril
+except ImportError:
+    import db  # type: ignore[no-redef]
+    from extractor import extract_report, list_dictionary_summary  # type: ignore[no-redef]
+    from load_synthetic import load_synthetic_data  # type: ignore[no-redef]
+    from muril_extractor import get_muril, init_muril  # type: ignore[no-redef]
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("sideeffect_radar.api")
 
 # Ephemeral in-memory rate-limit state (never written to disk, DB, or logs)
 _RATE_LIMIT_SALT = secrets.token_bytes(32)
 _RATE_LIMIT_WINDOW_SEC = 60.0
-_RATE_LIMIT_MAX_REQUESTS = 15
 _rate_buckets: dict[str, deque[float]] = {}
 
 
-def _record_and_check_bucket(raw_key: str, now: float, cutoff: float) -> bool:
-    """Return True if request is allowed for this hashed key (without recording on deny)."""
+def _get_rate_limit_max() -> int:
+    raw = os.environ.get("RATE_LIMIT", "15").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 15
+
+
+def _get_allowed_origins() -> list[str]:
+    raw = os.environ.get("ALLOWED_ORIGINS", "").strip()
+    if not raw:
+        return [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ]
+    return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+
+
+def _get_client_ip(request: Request) -> str:
+    """Read real client IP behind proxy (X-Forwarded-For), never stored or logged."""
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        first_ip = xff.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    return request.client.host if request.client else "unknown"
+
+
+def _is_valid_form_key(request: Request) -> bool:
+    expected = os.environ.get("FORM_KEY", "").strip()
+    if not expected:
+        return False
+    supplied = request.headers.get("x-form-key", "").strip()
+    if not supplied:
+        return False
+    return hmac.compare_digest(supplied, expected)
+
+
+def _check_bucket_allowed(raw_key: str, cutoff: float, max_requests: int) -> bool:
     bucket_key = hmac.new(_RATE_LIMIT_SALT, raw_key.encode("utf-8"), hashlib.sha256).hexdigest()
     dq = _rate_buckets.get(bucket_key)
     if dq is None:
@@ -42,7 +94,7 @@ def _record_and_check_bucket(raw_key: str, now: float, cutoff: float) -> bool:
         _rate_buckets[bucket_key] = dq
     while dq and dq[0] < cutoff:
         dq.popleft()
-    return len(dq) < _RATE_LIMIT_MAX_REQUESTS
+    return len(dq) < max_requests
 
 
 def _record_bucket(raw_key: str, now: float) -> None:
@@ -55,30 +107,30 @@ def _record_bucket(raw_key: str, now: float) -> None:
 
 
 def _check_rate_limit(request: Request) -> None:
-    """Enforce per-IP AND per-device sliding-window rate limits purely in memory.
+    """Enforce per-IP AND per-device sliding-window limits purely in memory.
 
-    Rotating or omitting X-Device-Id cannot bypass the limit because the salted hash
-    of the client IP is always checked independently. Neither the IP nor the device ID
-    is ever stored, logged, or returned.
+    Requests with a valid X-Form-Key (matching FORM_KEY env var) bypass rate limiting
+    so the Google Form integration is never throttled.
     """
+    if _is_valid_form_key(request):
+        return
+
     now = time.monotonic()
     cutoff = now - _RATE_LIMIT_WINDOW_SEC
+    max_requests = _get_rate_limit_max()
 
-    # Occasional cleanup of stale buckets so memory stays bounded
     if len(_rate_buckets) > 2000:
         stale_keys = [k for k, dq in _rate_buckets.items() if not dq or dq[-1] < cutoff]
         for k in stale_keys:
             _rate_buckets.pop(k, None)
 
-    client_host = request.client.host if request.client else "unknown"
-    keys = [f"ip:{client_host}"]
-
+    keys = [f"ip:{_get_client_ip(request)}"]
     device_id = request.headers.get("x-device-id", "").strip()
     if device_id:
         keys.append(f"dev:{device_id}")
 
     for raw_key in keys:
-        if not _record_and_check_bucket(raw_key, now, cutoff):
+        if not _check_bucket_allowed(raw_key, cutoff, max_requests):
             raise HTTPException(
                 status_code=429,
                 detail="Too many reports submitted from this device or network. Please wait a minute and try again.",
@@ -88,17 +140,114 @@ def _check_rate_limit(request: Request) -> None:
         _record_bucket(raw_key, now)
 
 
+def extract_hybrid(text: str, medicine_raw: str = "") -> dict[str, Any]:
+    """Combine rule-based dictionary extractor with MuRIL ONNX predictions.
+
+    Rules:
+    1. Run dictionary extractor exactly as before (medicine detection stays dictionary-only).
+    2. Run MuRIL on report text if available.
+    3. Drop any MuRIL effect that the dictionary marked as negated.
+    4. If MuRIL says "No reaction" and dictionary found no effects -> no_reaction = True.
+    5. If MuRIL says "No reaction" and dictionary found effects -> ignore MuRIL's "No reaction".
+    6. Deduplicate final effects and attach found_by ("dictionary" | "muril" | "both")
+       plus confidence (2 decimals) when MuRIL found it.
+    """
+    dict_res = extract_report(text, medicine_raw)
+    muril = get_muril()
+    muril_res = muril.predict(text) if muril.available else None
+
+    if muril_res is None:
+        dict_effects = [
+            {
+                "term": e["term"],
+                "matched_text": e["matched_text"],
+                "found_by": "dictionary",
+            }
+            for e in dict_res["effects"]
+        ]
+        result = dict(dict_res)
+        result["effects"] = dict_effects
+        result["extractor"] = "dictionary"
+        return result
+
+    negated_terms = {n["term"] for n in dict_res["negated_effects"]}
+
+    muril_by_term: dict[str, float] = {}
+    for me in muril_res["effects"]:
+        term = me["term"]
+        if term in negated_terms:
+            continue
+        muril_by_term[term] = float(me["confidence"])
+
+    combined: list[dict[str, Any]] = []
+    seen_terms: set[str] = set()
+
+    for de in dict_res["effects"]:
+        term = de["term"]
+        if term in seen_terms:
+            continue
+        seen_terms.add(term)
+        if term in muril_by_term:
+            combined.append(
+                {
+                    "term": term,
+                    "matched_text": de["matched_text"],
+                    "found_by": "both",
+                    "confidence": muril_by_term[term],
+                }
+            )
+        else:
+            combined.append(
+                {
+                    "term": term,
+                    "matched_text": de["matched_text"],
+                    "found_by": "dictionary",
+                }
+            )
+
+    for term, conf in muril_by_term.items():
+        if term in seen_terms:
+            continue
+        seen_terms.add(term)
+        combined.append(
+            {
+                "term": term,
+                "matched_text": "",
+                "found_by": "muril",
+                "confidence": conf,
+            }
+        )
+
+    no_reaction = bool(dict_res["no_reaction"])
+    if muril_res["no_reaction"] and not combined:
+        no_reaction = True
+    if combined:
+        no_reaction = False
+
+    result = dict(dict_res)
+    result["effects"] = combined
+    result["no_reaction"] = no_reaction
+    result["recognised"] = bool(combined or no_reaction)
+    result["extractor"] = "dictionary+muril"
+    return result
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    if db.count_reports() == 0:
+        logger.info("Empty database detected on startup; loading synthetic demo data.")
+        load_synthetic_data(reset=False)
+    init_muril()
     yield
 
 
 app = FastAPI(
     title="SideEffect Radar v2 API",
-    version="2.0.0",
+    version="2.1.0",
     description=(
         "Anonymous Hinglish medicine side-effect reporting and pattern-flagging API. "
+        "Hybrid dictionary + compressed MuRIL ONNX extractor. "
         "Flags patterns for human expert review. Not medical advice."
     ),
     lifespan=lifespan,
@@ -106,13 +255,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=_get_allowed_origins(),
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Device-Id"],
+    allow_headers=["Content-Type", "X-Device-Id", "X-Form-Key", "X-Admin-Key"],
 )
 
 
@@ -138,26 +284,98 @@ class ReportCreate(BaseModel):
         return stripped
 
 
-@app.get("/api/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "service": "sideeffect-radar-v2"}
+class LegacyReportCreate(BaseModel):
+    """Compatibility schema for existing Google Apps Script POST /report."""
+
+    consent: bool = Field(...)
+    medicine: str = Field(default="Don't know", max_length=120)
+    text: str = Field(..., min_length=1, max_length=2000)
+    source: Literal["web", "qr", "google_form", "synthetic"] = "google_form"
+
+    @field_validator("consent")
+    @classmethod
+    def consent_must_be_true(cls, v: bool) -> bool:
+        if v is not True:
+            raise ValueError("You must confirm you are 18+ and consent to anonymous reporting.")
+        return v
+
+    @field_validator("text")
+    @classmethod
+    def text_min_length(cls, v: str) -> str:
+        stripped = v.strip()
+        if len(stripped) < 8:
+            raise ValueError("Please enter at least 8 characters describing what happened.")
+        return stripped
 
 
-@app.post("/api/reports", status_code=201)
-def create_report(payload: ReportCreate, request: Request) -> dict:
+def _handle_create_report(
+    consent: bool,
+    medicine: str,
+    text: str,
+    channel: str,
+    request: Request,
+) -> dict[str, Any]:
     _check_rate_limit(request)
-    extracted = extract_report(payload.text, payload.medicine)
+    extracted = extract_hybrid(text, medicine)
     saved = db.save_report(
         extracted=extracted,
-        text_raw=payload.text,
-        channel=payload.channel,
-        consent=payload.consent,
-        is_synthetic=(payload.channel == "synthetic"),
+        text_raw=text,
+        channel=channel,
+        consent=consent,
+        is_synthetic=(channel == "synthetic"),
     )
     return {
         "report": saved,
+        "extractor": saved.get("extractor") or extracted["extractor"],
         "disclaimer": "Anonymous report saved. Flags patterns for human expert review. Not medical advice.",
     }
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    muril = get_muril()
+    return {
+        "status": "ok",
+        "service": "sideeffect-radar-v2",
+        "database": db.backend_name(),
+        "muril": muril.status,
+        "model_load_time_seconds": muril.load_time_seconds,
+    }
+
+
+@app.post("/api/reports", status_code=201)
+def create_report(payload: ReportCreate, request: Request) -> dict[str, Any]:
+    return _handle_create_report(
+        consent=payload.consent,
+        medicine=payload.medicine,
+        text=payload.text,
+        channel=payload.channel,
+        request=request,
+    )
+
+
+@app.post("/report", status_code=201)
+def create_report_legacy(payload: LegacyReportCreate, request: Request) -> dict[str, Any]:
+    """Compatibility endpoint for Google Form Apps Script (maps source -> channel)."""
+    return _handle_create_report(
+        consent=payload.consent,
+        medicine=payload.medicine,
+        text=payload.text,
+        channel=payload.source,
+        request=request,
+    )
+
+
+@app.post("/api/admin/reseed")
+def admin_reseed(request: Request) -> dict[str, Any]:
+    expected = os.environ.get("ADMIN_KEY", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="ADMIN_KEY is not configured.")
+    supplied = request.headers.get("x-admin-key", "").strip()
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=403, detail="Invalid admin key.")
+    stats = load_synthetic_data(reset=True)
+    return {"status": "reseeded", "stats": stats}
 
 
 @app.get("/api/reports")
@@ -168,7 +386,7 @@ def get_reports(
     medicine: str | None = Query(default=None),
     channel: Literal["web", "qr", "google_form", "synthetic"] | None = Query(default=None),
     include_duplicates: bool = Query(default=True),
-) -> dict:
+) -> dict[str, Any]:
     items = db.list_reports(
         limit=limit,
         offset=offset,
@@ -181,25 +399,25 @@ def get_reports(
 
 
 @app.get("/api/medicines")
-def get_medicines() -> dict:
+def get_medicines() -> dict[str, Any]:
     items = db.list_medicines()
     return {"items": items, "count": len(items)}
 
 
 @app.get("/api/effects")
-def get_effects(medicine: str | None = Query(default=None)) -> dict:
+def get_effects(medicine: str | None = Query(default=None)) -> dict[str, Any]:
     items = db.get_effects_last_30_days(medicine=medicine)
     return {"window_days": 30, "medicine": medicine, "items": items}
 
 
 @app.get("/api/medicines/{medicine_name}/effects")
-def get_medicine_effects(medicine_name: str) -> dict:
+def get_medicine_effects(medicine_name: str) -> dict[str, Any]:
     items = db.get_effects_last_30_days(medicine=medicine_name)
     return {"window_days": 30, "medicine": medicine_name, "items": items}
 
 
 @app.get("/api/alerts")
-def get_alerts() -> dict:
+def get_alerts() -> dict[str, Any]:
     items = db.get_spike_alerts()
     return {
         "rule": ">= 3 non-duplicate reports in last 24h and > 2x daily average of previous 14 days",
@@ -210,7 +428,7 @@ def get_alerts() -> dict:
 
 
 @app.get("/api/stats/channels")
-def get_channel_stats() -> dict:
+def get_channel_stats() -> dict[str, Any]:
     return {"items": db.get_channel_counts()}
 
 
@@ -218,20 +436,20 @@ def get_channel_stats() -> dict:
 def get_daily_stats(
     month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
     medicine: str | None = Query(default=None),
-) -> dict:
+) -> dict[str, Any]:
     return {"month": month, "medicine": medicine, "items": db.get_daily_counts(month=month, medicine=medicine)}
 
 
 @app.get("/api/stats/monthly")
-def get_monthly_stats(medicine: str | None = Query(default=None)) -> dict:
+def get_monthly_stats(medicine: str | None = Query(default=None)) -> dict[str, Any]:
     return {"medicine": medicine, "items": db.get_monthly_counts(medicine=medicine)}
 
 
 @app.get("/api/stats/summary")
-def get_summary_stats() -> dict:
+def get_summary_stats() -> dict[str, Any]:
     return db.get_summary()
 
 
 @app.get("/api/dictionary")
-def get_dictionary() -> dict:
+def get_dictionary() -> dict[str, Any]:
     return list_dictionary_summary()

@@ -4,6 +4,8 @@ __pycache__/
 *.db
 *.sqlite
 *.sqlite3
+backend/model/
+backend/model_backup*/
 
 # Node / Vite
 frontend/node_modules/

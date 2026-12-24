@@ -244,6 +244,9 @@ export default function Report({ sourceChannel = "web", navigate }) {
                     Channel: {result.channel}
                     {result.is_duplicate ? " · Saved as Duplicate (excluded from counts)" : ""}
                   </p>
+                  <p className="card-subtitle">
+                    Read by: {result.extractor === "dictionary+muril" ? "dictionary + MuRIL" : "dictionary"}
+                  </p>
                 </div>
               </div>
               {result.is_duplicate && <span className="tag tag-duplicate">Duplicate</span>}
@@ -269,8 +272,23 @@ export default function Report({ sourceChannel = "web", navigate }) {
                   <div className="effect-match-list">
                     {result.effects.map((eff, i) => (
                       <div key={`${eff.term}-${i}`} className="effect-match-item">
-                        <strong>{eff.term}</strong>
-                        <span>Your words: &ldquo;{eff.matched_text}&rdquo;</span>
+                        <strong>
+                          {eff.term}
+                          {eff.found_by === "muril" && (
+                            <span className="card-subtitle" style={{ fontWeight: 400, fontStyle: "normal" }}>
+                              {" "}(MuRIL)
+                            </span>
+                          )}
+                        </strong>
+                        {eff.matched_text ? (
+                          <span>Your words: &ldquo;{eff.matched_text}&rdquo;</span>
+                        ) : (
+                          <span>
+                            {eff.confidence !== undefined
+                              ? `Confidence: ${eff.confidence.toFixed(2)}`
+                              : ""}
+                          </span>
+                        )}
                       </div>
                     ))}
                   </div>
