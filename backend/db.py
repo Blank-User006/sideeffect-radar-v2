@@ -10,6 +10,7 @@ are ever written to the database.
 from __future__ import annotations
 
 import json
+import re
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -29,12 +30,24 @@ def _database_url() -> str:
     return raw
 
 
+def db_schema() -> str:
+    """Postgres schema for v2's tables. Default "v2", so v2 never touches v1's tables
+    (v1 uses "public" in the same Supabase database). Override with DB_SCHEMA."""
+    name = os.environ.get("DB_SCHEMA", "v2").strip().lower() or "v2"
+    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", name):
+        raise ValueError(f"Invalid DB_SCHEMA {name!r}: use letters, numbers and underscores only.")
+    return name
+
+
+_schema_ready = False
+
+
 def is_postgres() -> bool:
     return bool(_database_url())
 
 
 def backend_name() -> str:
-    return "postgres" if is_postgres() else "sqlite"
+    return f"postgres (schema {db_schema()})" if is_postgres() else "sqlite"
 
 
 def _ph() -> str:
@@ -55,7 +68,15 @@ def get_connection(db_path: Path = DB_PATH) -> Iterator[Any]:
         import psycopg
         from psycopg.rows import dict_row
 
+        global _schema_ready
         conn = psycopg.connect(url, row_factory=dict_row, connect_timeout=15)
+        schema = db_schema()
+        if not _schema_ready:
+            conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+            conn.commit()
+            _schema_ready = True
+        conn.execute(f'SET search_path TO "{schema}"')
+        conn.commit()
         try:
             yield conn
             conn.commit()
