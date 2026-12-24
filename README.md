@@ -43,11 +43,14 @@ What the loader does:
 - Marks every loaded and demo-spike row as `synthetic`.
 
 ### 2. Start the backend API (port 8000)
-Open Terminal 1 in the project root:
+Open Terminal 1 in the project root. Set a reviewer passcode for testing, then start the server:
 
 ```powershell
+$env:REVIEWER_KEY="test123"
 py -3.12 -m uvicorn backend.main:app --reload --port 8000
 ```
+
+Without `REVIEWER_KEY` on your laptop, the dashboard is open to anyone on `localhost` (handy for quick checks).
 
 - Health check: `http://127.0.0.1:8000/api/health` (shows `"muril": "loaded"` when the model is working)
 - Interactive API docs: `http://127.0.0.1:8000/docs`
@@ -95,6 +98,20 @@ Turning MuRIL on and off:
 Model source: `anu1234radha/sideeffect-muril-onnx` on Hugging Face (`model_int8.onnx`, `id_map.npy`, `tokenizer.json`, `radar_config.json`).
 
 Measured on Linux: about 320 MB memory for the whole running server (MuRIL model plus the medicine list), about 60 ms per prediction.
+
+---
+
+## Who can see what
+
+| Who | Can open |
+|---|---|
+| Public (website, QR code, Google Form) | Report page and About only |
+| Reviewers with the passcode | Dashboard, Alerts, Needs review |
+
+- The lock is on the backend: every endpoint that reads reports, stats or alerts needs the header `X-Reviewer-Key` with the `REVIEWER_KEY` value. Submitting a report (`POST /api/reports`, `POST /report`) stays open.
+- The website opens on the Report page. Reviewers click **Reviewer** at the bottom of the sidebar and enter the passcode. It is kept only for that browser tab session (`sessionStorage`); **Log out** clears it.
+- After 10 wrong passcodes in a minute from one network, further tries are refused for a minute.
+- If the server runs on Postgres (deployed) and `REVIEWER_KEY` is not set, the dashboard endpoints stay locked (503) rather than open. `/api/health` shows `reviewer_lock`: `on`, `open` (laptop without a key) or `misconfigured`.
 
 ---
 
@@ -154,6 +171,7 @@ Environment variables:
 | `ALLOWED_ORIGINS` | your Vercel URL(s), comma-separated, no trailing slash |
 | `ADMIN_KEY` | a long random string (protects `POST /api/admin/reseed`) |
 | `FORM_KEY` | a long random string (Google Form script sends it as `X-Form-Key`) |
+| `REVIEWER_KEY` | the reviewer passcode for the dashboard (long, not shared publicly) |
 | `USE_MURIL` | `1` |
 | `RATE_LIMIT` | optional, reports per minute per network/device (default 15) |
 

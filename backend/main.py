@@ -24,7 +24,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
@@ -140,6 +140,55 @@ def _check_rate_limit(request: Request) -> None:
 
     for raw_key in keys:
         _record_bucket(raw_key, now)
+
+
+# ---------------------------------------------------------------------------
+# Reviewer passcode: the public can only submit reports. Reading reports, stats
+# and alerts needs the REVIEWER_KEY (sent by the dashboard as X-Reviewer-Key).
+# ---------------------------------------------------------------------------
+_failed_logins: dict[str, deque[float]] = {}
+_MAX_FAILED_LOGINS_PER_MIN = 10
+
+
+def _reviewer_mode() -> str:
+    """'on' when REVIEWER_KEY is set; 'open' on a laptop without it; 'misconfigured' if deployed without it."""
+    if os.environ.get("REVIEWER_KEY", "").strip():
+        return "on"
+    return "misconfigured" if db.is_postgres() else "open"
+
+
+def _too_many_failed_logins(request: Request) -> bool:
+    key = hmac.new(_RATE_LIMIT_SALT, f"login:{_get_client_ip(request)}".encode(), hashlib.sha256).hexdigest()
+    dq = _failed_logins.setdefault(key, deque())
+    cutoff = time.monotonic() - 60.0
+    while dq and dq[0] < cutoff:
+        dq.popleft()
+    return len(dq) >= _MAX_FAILED_LOGINS_PER_MIN
+
+
+def _record_failed_login(request: Request) -> None:
+    key = hmac.new(_RATE_LIMIT_SALT, f"login:{_get_client_ip(request)}".encode(), hashlib.sha256).hexdigest()
+    _failed_logins.setdefault(key, deque()).append(time.monotonic())
+    if len(_failed_logins) > 2000:
+        _failed_logins.clear()
+
+
+def require_reviewer(request: Request) -> None:
+    mode = _reviewer_mode()
+    if mode == "open":
+        return
+    if mode == "misconfigured":
+        raise HTTPException(status_code=503, detail="Reviewer access is not configured on the server (REVIEWER_KEY).")
+    if _too_many_failed_logins(request):
+        raise HTTPException(status_code=429, detail="Too many wrong passcodes. Please wait a minute.")
+    supplied = request.headers.get("x-reviewer-key", "").strip()
+    if not supplied or not hmac.compare_digest(supplied, os.environ["REVIEWER_KEY"].strip()):
+        if supplied:
+            _record_failed_login(request)
+        raise HTTPException(status_code=401, detail="Reviewer passcode required.")
+
+
+REVIEWER_ONLY = [Depends(require_reviewer)]
 
 
 def extract_hybrid(text: str, medicine_raw: str = "") -> dict[str, Any]:
@@ -261,7 +310,7 @@ app.add_middleware(
     allow_origins=_get_allowed_origins(),
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Device-Id", "X-Form-Key", "X-Admin-Key"],
+    allow_headers=["Content-Type", "X-Device-Id", "X-Form-Key", "X-Admin-Key", "X-Reviewer-Key"],
 )
 
 
@@ -343,8 +392,15 @@ def health() -> dict[str, Any]:
         "database": db.backend_name(),
         "muril": muril.status,
         "medicine_list": medicine_list.status(),
+        "reviewer_lock": _reviewer_mode(),
         "model_load_time_seconds": muril.load_time_seconds,
     }
+
+
+@app.post("/api/reviewer/check", dependencies=REVIEWER_ONLY)
+def reviewer_check() -> dict[str, Any]:
+    """Used by the reviewer login: succeeds only with the right passcode."""
+    return {"ok": True, "reviewer_lock": _reviewer_mode()}
 
 
 @app.post("/api/reports", status_code=201)
@@ -382,7 +438,7 @@ def admin_reseed(request: Request) -> dict[str, Any]:
     return {"status": "reseeded", "stats": stats}
 
 
-@app.get("/api/reports")
+@app.get("/api/reports", dependencies=REVIEWER_ONLY)
 def get_reports(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -402,7 +458,7 @@ def get_reports(
     return {"items": items, "count": len(items)}
 
 
-@app.get("/api/review-queue")
+@app.get("/api/review-queue", dependencies=REVIEWER_ONLY)
 def get_review_queue(
     kind: Literal["effect", "medicine"] = Query(default="effect"),
     limit: int = Query(default=20, ge=1, le=100),
@@ -411,25 +467,25 @@ def get_review_queue(
     return db.list_review_queue(kind=kind, limit=limit)
 
 
-@app.get("/api/medicines")
+@app.get("/api/medicines", dependencies=REVIEWER_ONLY)
 def get_medicines() -> dict[str, Any]:
     items = db.list_medicines()
     return {"items": items, "count": len(items)}
 
 
-@app.get("/api/effects")
+@app.get("/api/effects", dependencies=REVIEWER_ONLY)
 def get_effects(medicine: str | None = Query(default=None)) -> dict[str, Any]:
     items = db.get_effects_last_30_days(medicine=medicine)
     return {"window_days": 30, "medicine": medicine, "items": items}
 
 
-@app.get("/api/medicines/{medicine_name}/effects")
+@app.get("/api/medicines/{medicine_name}/effects", dependencies=REVIEWER_ONLY)
 def get_medicine_effects(medicine_name: str) -> dict[str, Any]:
     items = db.get_effects_last_30_days(medicine=medicine_name)
     return {"window_days": 30, "medicine": medicine_name, "items": items}
 
 
-@app.get("/api/alerts")
+@app.get("/api/alerts", dependencies=REVIEWER_ONLY)
 def get_alerts() -> dict[str, Any]:
     items = db.get_spike_alerts()
     return {
@@ -440,12 +496,12 @@ def get_alerts() -> dict[str, Any]:
     }
 
 
-@app.get("/api/stats/channels")
+@app.get("/api/stats/channels", dependencies=REVIEWER_ONLY)
 def get_channel_stats() -> dict[str, Any]:
     return {"items": db.get_channel_counts()}
 
 
-@app.get("/api/stats/daily")
+@app.get("/api/stats/daily", dependencies=REVIEWER_ONLY)
 def get_daily_stats(
     month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
     medicine: str | None = Query(default=None),
@@ -453,12 +509,12 @@ def get_daily_stats(
     return {"month": month, "medicine": medicine, "items": db.get_daily_counts(month=month, medicine=medicine)}
 
 
-@app.get("/api/stats/monthly")
+@app.get("/api/stats/monthly", dependencies=REVIEWER_ONLY)
 def get_monthly_stats(medicine: str | None = Query(default=None)) -> dict[str, Any]:
     return {"medicine": medicine, "items": db.get_monthly_counts(medicine=medicine)}
 
 
-@app.get("/api/stats/summary")
+@app.get("/api/stats/summary", dependencies=REVIEWER_ONLY)
 def get_summary_stats() -> dict[str, Any]:
     return db.get_summary()
 

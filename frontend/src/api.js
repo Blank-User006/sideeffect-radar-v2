@@ -1,6 +1,46 @@
 const DEVICE_KEY = "sideeffect_radar_anon_device_id";
 const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
 const SLOW_REQUEST_MS = 5000;
+const REVIEWER_KEY_STORE = "sideeffect_radar_reviewer_key";
+
+// ---- Reviewer passcode (kept only for this browser tab session) ----
+const reviewerListeners = new Set();
+
+export function getReviewerKey() {
+  try {
+    return window.sessionStorage.getItem(REVIEWER_KEY_STORE) || "";
+  } catch {
+    return "";
+  }
+}
+
+function notifyReviewer() {
+  const has = Boolean(getReviewerKey());
+  reviewerListeners.forEach((fn) => fn(has));
+}
+
+export function setReviewerKey(key) {
+  try {
+    window.sessionStorage.setItem(REVIEWER_KEY_STORE, key);
+  } catch {
+    // storage blocked: the key then only lasts until reload
+  }
+  notifyReviewer();
+}
+
+export function clearReviewerKey() {
+  try {
+    window.sessionStorage.removeItem(REVIEWER_KEY_STORE);
+  } catch {
+    // ignore
+  }
+  notifyReviewer();
+}
+
+export function subscribeReviewer(listener) {
+  reviewerListeners.add(listener);
+  return () => reviewerListeners.delete(listener);
+}
 
 let activeSlowCount = 0;
 const slowListeners = new Set();
@@ -40,9 +80,13 @@ async function fetchJson(path, options = {}) {
     notifySlowListeners();
   }, SLOW_REQUEST_MS);
 
+  const reviewerKey = getReviewerKey();
+  const finalOptions = { ...options, headers: { ...(options.headers || {}) } };
+  if (reviewerKey) finalOptions.headers["X-Reviewer-Key"] = reviewerKey;
+
   let res;
   try {
-    res = await fetch(url, options);
+    res = await fetch(url, finalOptions);
   } finally {
     window.clearTimeout(timer);
     if (markedSlow) {
@@ -63,9 +107,24 @@ async function fetchJson(path, options = {}) {
       `Request failed (${res.status})`;
     const err = new Error(typeof msg === "string" ? msg.replace(/^Value error,\s*/i, "") : "Request failed");
     err.status = res.status;
+    // A wrong or expired passcode logs the reviewer out
+    if (res.status === 401 && reviewerKey) clearReviewerKey();
     throw err;
   }
   return data;
+}
+
+export function getHealth() {
+  return fetchJson("/api/health");
+}
+
+// Checks a passcode without saving it; resolves true or false
+export async function checkReviewerKey(key) {
+  const url = `${API_BASE}/api/reviewer/check`;
+  const res = await fetch(url, { method: "POST", headers: { "X-Reviewer-Key": key } });
+  if (res.status === 429) throw new Error("Too many wrong passcodes. Please wait a minute.");
+  if (res.status === 503) throw new Error("Reviewer access is not set up on the server yet.");
+  return res.ok;
 }
 
 export function getSummary() {

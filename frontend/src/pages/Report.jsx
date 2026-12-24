@@ -71,7 +71,7 @@ const SOURCE_LABELS = {
   unknown: "not identified",
 };
 
-export default function Report({ sourceChannel = "web", navigate }) {
+export default function Report({ sourceChannel = "web", navigate, isReviewer = false }) {
   const [consent, setConsent] = useState(false);
   const [medicine, setMedicine] = useState("Don't know");
   const [text, setText] = useState("");
@@ -220,13 +220,15 @@ export default function Report({ sourceChannel = "web", navigate }) {
                 {submitting ? "Analysing & saving..." : "Submit anonymous report"}
                 <IconArrowRight size={15} />
               </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => navigate("/")}
-              >
-                Back to dashboard
-              </button>
+              {isReviewer && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => navigate("/")}
+                >
+                  Back to dashboard
+                </button>
+              )}
             </div>
           </form>
         </div>
